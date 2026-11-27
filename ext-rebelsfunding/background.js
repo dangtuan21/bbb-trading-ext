@@ -44,7 +44,10 @@ const DEFAULT_TRADE_MIN_PL_PCT = 0.5;
 // hiccup block or skew an entire scan.
 async function fnFetchTradeMinPlPct() {
   try {
-    const res = await fetch(CONFIG_MIRROR_URL, { cache: 'no-store' });
+    // The whole moreleadnow.com domain sits behind Caddy Basic Auth (see
+    // deploy/Caddyfile), /data/ included -- without the header this got a
+    // 401 and quietly fell back to DEFAULT_TRADE_MIN_PL_PCT every scan.
+    const res = await fetch(CONFIG_MIRROR_URL, { cache: 'no-store', headers: { Authorization: SERVER_AUTH } });
     if (!res.ok) return DEFAULT_TRADE_MIN_PL_PCT;
     const json = await res.json();
     const n = Number(json?.['trade-min-pl-pct']);
@@ -53,6 +56,34 @@ async function fnFetchTradeMinPlPct() {
     return DEFAULT_TRADE_MIN_PL_PCT;
   }
 }
+
+// RF Client Zone's Open trades list has no current price, but the
+// dashboard's stop-loss risk ($) needs one (Latest, see stopLossRiskAmount
+// in trading-console/src/lib/compute.js). Use market-server's own FX rates
+// (market.csv: Symbol,Rate,FetchedAt, refreshed on its configured
+// interval). Fetched once per scan; {} on any failure, which just leaves
+// Latest blank for that scan.
+const MARKET_RATES_URL = 'https://moreleadnow.com/data/market.csv';
+async function fnFetchMarketRates() {
+  try {
+    const res = await fetch(MARKET_RATES_URL, { cache: 'no-store', headers: { Authorization: SERVER_AUTH } });
+    if (!res.ok) return {};
+    const rates = {};
+    for (const line of (await res.text()).split('\n').slice(1)) {
+      const [symbol, rate] = line.split(',');
+      if (symbol && Number.isFinite(parseFloat(rate))) rates[symbol.trim()] = rate.trim();
+    }
+    return rates;
+  } catch {
+    return {};
+  }
+}
+
+// Read positions and account figures from RF Client Zone's own account
+// page instead of opening RF-Trader for every account (Tuan, 2026-11-27).
+// The RF-Trader path is kept behind this flag in case the account page
+// ever stops showing something the dashboard needs.
+const USE_RF_TRADER = false;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -431,6 +462,80 @@ function fnScrapeBalanceEquity(expectedAccountId) {
     // requested one -- a first-line snapshot of whatever card is showing.
     mismatchContext: accountIdFound === false ? lines.slice(0, 12) : null,
   };
+}
+
+// Reads the account Details page's "Trading information" and "Challenge
+// rules" / "Account rules" cards (confirmed live 2026-11-27):
+//   Used margin $4,813.59 / Unrealized P/L +$338.44
+//   "of 8% profit target" (Funded: "No profit target on this account.")
+//   Daily drawdown "0% / 5%", Absolute drawdown "0% / 10%"
+//   Initial balance $40,000.00, Today's starting equity $39,819.63
+// Raw strings only -- scrapeAccount turns them into the CSV fields.
+function fnScrapeAccountRules() {
+  const lines = (document.body.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  function valueAfter(label) {
+    const idx = lines.indexOf(label);
+    return idx >= 0 && idx + 1 < lines.length ? lines[idx + 1] : '';
+  }
+  function limitPct(label) {
+    const m = valueAfter(label).match(/\/\s*([\d.]+)%/);
+    return m ? m[1] : '';
+  }
+  const target = lines.map((l) => l.match(/^of ([\d.]+)% profit target$/)).find(Boolean);
+  return {
+    usedMargin: valueAfter('Used margin'),
+    unrealizedPL: valueAfter('Unrealized P/L'),
+    initialBalance: valueAfter('Initial balance'),
+    todayStartingEquity: valueAfter("Today's starting equity"),
+    dailyDrawdownLimitPct: limitPct('Daily drawdown'),
+    absoluteDrawdownLimitPct: limitPct('Absolute drawdown'),
+    profitTargetPct: target ? target[1] : '',
+  };
+}
+
+// On the Statistics page: switches the "Trade list" segmented control to
+// Open and reads that table (Symbol, Order number, Direction, Open price,
+// Stop loss, Take profit, Volume, Opened). Prices come rounded to 4
+// decimals -- the site's own /api/history returns them that way too.
+// The Symbol cell also holds a mobile-only sub-line ("3.30 lots · date"),
+// so only its first text node is the symbol.
+async function fnScrapeOpenTrades() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const openBtn = Array.from(document.querySelectorAll('[aria-label="Trade list"] button')).find(
+    (b) => b.textContent.trim() === 'Open'
+  );
+  if (!openBtn) return { found: false, reason: 'open-button-not-found' };
+  if (openBtn.getAttribute('aria-pressed') !== 'true') openBtn.click();
+  for (let i = 0; i < 15; i++) {
+    await sleep(200);
+    if (openBtn.getAttribute('aria-pressed') !== 'true') continue;
+    const table = Array.from(document.querySelectorAll('table')).find((t) => {
+      const h = Array.from(t.querySelectorAll('thead th')).map((th) => th.textContent.trim());
+      return h.includes('Order number') && h.includes('Open price') && !h.includes('Close price');
+    });
+    if (!table) continue;
+    const headers = Array.from(table.querySelectorAll('thead th')).map((th) => th.textContent.trim());
+    const col = (name) => headers.indexOf(name);
+    const trades = [];
+    for (const tr of table.querySelectorAll('tbody tr')) {
+      const cells = tr.querySelectorAll('td');
+      const text = (name) => (cells[col(name)] ? cells[col(name)].textContent.trim() : '');
+      const orderNumber = text('Order number');
+      if (!/^\d+$/.test(orderNumber)) continue; // "no records" placeholder row
+      const symCell = cells[col('Symbol')];
+      trades.push({
+        orderNumber,
+        symbol: symCell ? symCell.childNodes[0].textContent.trim() : '',
+        direction: text('Direction'),
+        openPrice: text('Open price'),
+        stopLoss: text('Stop loss'),
+        takeProfit: text('Take profit'),
+        volume: text('Volume'),
+      });
+    }
+    return { found: true, trades };
+  }
+  return { found: false, reason: 'open-table-not-found' };
 }
 
 // Total Trades used to be read off RF Client Zone's "Show Detailed
@@ -1032,6 +1137,13 @@ function money(s) {
   return (s || '').replace('$', '').replace(/,/g, '').trim();
 }
 
+// Number or null. Accepts money()'s output, including a leading "+"
+// (Unrealized P/L shows as "+$338.44").
+function num(s) {
+  const n = parseFloat(String(s ?? '').replace(/,/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
 async function dismissRouteModal(tabId) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab.url || !tab.url.includes('(modal:')) return;
@@ -1146,7 +1258,7 @@ async function scrapeRfTraderPositions(tabId, expectedAccountId) {
   };
 }
 
-async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
+async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
   await chrome.tabs.update(scanTabId, { url: REBELSFUNDING_URL });
   await waitForTabComplete(scanTabId);
   await waitForTextInTab(scanTabId, 'Details', 10000);
@@ -1248,6 +1360,16 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
   const balance = money(details?.balance || acc.balance);
   let equity = money(details?.equity || '');
 
+  // Account figures from this same Details page (see fnScrapeAccountRules).
+  // An open trade shows up as Used margin > 0 or a non-zero Unrealized P/L;
+  // accounts with neither skip the Statistics page entirely (Tuan,
+  // 2026-11-27: only accounts with positions need the full read).
+  const rules = (await execInTab(scanTabId, fnScrapeAccountRules).catch(() => null)) || {};
+  const usedMarginNum = num(money(rules.usedMargin));
+  const unrealizedNum = num(money(rules.unrealizedPL));
+  const hasOpenPosition = (usedMarginNum !== null && usedMarginNum > 0) || (unrealizedNum !== null && unrealizedNum !== 0);
+  let openTrades = null;
+
   // Total Trades ("A Trades") lives on this same Details page's
   // "Statistics" card -- click it, land on the Charts page, select Closed
   // Trades (its default tab, but selected explicitly rather than assumed),
@@ -1260,7 +1382,9 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
   // before.
   let totalTrades = '';
   let totalTradesDiag = null;
-  const statsCardClickResult = await execInTab(scanTabId, fnClickStatisticsCard).catch(() => null);
+  const statsCardClickResult = hasOpenPosition
+    ? await execInTab(scanTabId, fnClickStatisticsCard).catch(() => null)
+    : null;
   if (statsCardClickResult?.clicked) {
     await waitForTextInTab(scanTabId, 'Profit balance', 8000);
     await execInTab(scanTabId, fnClickClosedTradesTab).catch(() => {});
@@ -1312,9 +1436,12 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
     } else {
       totalTradesDiag = { reason: 'closed-trades-table-not-found' };
     }
+    // Same Statistics page: switch the trade list to Open and read the
+    // positions there, instead of logging into RF-Trader for them.
+    openTrades = await execInTab(scanTabId, fnScrapeOpenTrades).catch((err) => ({ found: false, reason: String(err) }));
     await execInTab(scanTabId, fnGoBack).catch(() => {});
     await waitForTextInTab(scanTabId, 'Balance', 8000);
-  } else {
+  } else if (hasOpenPosition) {
     totalTradesDiag = { reason: 'statistics-card-not-found' };
   }
 
@@ -1332,15 +1459,79 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
   let currentValuePct = '';
   let profitTarget = '';
   let diag = null;
+
+  // Account figures from the Details page's rule cards, in the same CSV
+  // formats RF-Trader's Contest stats produced (checked against live rows,
+  // 2026-11-27): Max Daily DD = daily % x today's starting equity, Max DD =
+  // absolute % x initial balance, Profit Target = target % x initial
+  // balance (blank on Funded, which has none), Today DD = how far equity
+  // is below today's starting equity, Current Value = how far equity is
+  // below the initial balance (both 0 when above).
+  {
+    const initialNum = num(money(rules.initialBalance));
+    const startEqNum = num(money(rules.todayStartingEquity));
+    const equityNum = num(equity);
+    const dailyPct = num(rules.dailyDrawdownLimitPct);
+    const absPct = num(rules.absoluteDrawdownLimitPct);
+    const targetPct = num(rules.profitTargetPct);
+    if (initialNum !== null) initialBalance = String(initialNum);
+    if (startEqNum !== null) startingEquity = startEqNum.toFixed(2);
+    if (dailyPct !== null) {
+      maxDailyDrawdownPct = String(dailyPct);
+      if (startEqNum !== null) maxDailyDrawdown = (startEqNum * dailyPct / 100).toFixed(2);
+    }
+    if (startEqNum !== null && startEqNum > 0 && equityNum !== null) {
+      const td = Math.max(0, startEqNum - equityNum);
+      todayDrawdown = td.toFixed(2);
+      todayDrawdownPct = String(Number((td / startEqNum * 100).toFixed(2)));
+    }
+    if (absPct !== null) {
+      maxDrawdownPct = String(absPct);
+      if (initialNum !== null) maxDrawdownAmount = (initialNum * absPct / 100).toFixed(2);
+    }
+    if (initialNum !== null && equityNum !== null) {
+      const cv = Math.max(0, initialNum - equityNum);
+      currentValueAmount = cv.toFixed(2);
+      const maxDd = num(maxDrawdownAmount);
+      if (maxDd) currentValuePct = (cv / maxDd * 100).toFixed(2);
+    }
+    if (targetPct !== null && initialNum !== null) profitTarget = (initialNum * targetPct / 100).toFixed(2);
+    if (unrealizedNum !== null) accountPL = unrealizedNum.toFixed(2);
+  }
+
+  // Positions from the Statistics page's Open list (fnScrapeOpenTrades).
+  // The site only gives the account's total Unrealized P/L, not each
+  // trade's, so with several open trades the total goes on the first and
+  // the rest get 0 -- the dashboard sums them per symbol/account, so the
+  // total still comes out right. Latest comes from market-server's rates.
+  if (openTrades?.found) {
+    const priceOrNone = (p) => (num(p) ? p : 'none');
+    positions = openTrades.trades.map((t, i) => ({
+      PosID: `#${t.orderNumber}`,
+      Symbol: t.symbol,
+      Direction: t.direction ? t.direction[0].toUpperCase() + t.direction.slice(1).toLowerCase() : '',
+      Size: (t.volume.match(/[\d.]+/) || [''])[0],
+      SizeUnit: /lot/i.test(t.volume) ? 'lot' : '',
+      Opening: t.openPrice,
+      Latest: marketRates[t.symbol] || '',
+      StopLossPrice: priceOrNone(t.stopLoss),
+      TakeProfitPrice: priceOrNone(t.takeProfit),
+      PositionPL: i === 0 ? accountPL : '0.00',
+    }));
+  } else if (hasOpenPosition) {
+    diag = { reason: 'open-trades-not-read', detail: openTrades?.reason || 'statistics-page-not-opened' };
+  }
   // waitForNewTab must start listening BEFORE the click, not after -- the
   // click's window.open() can fire (and the tabs.onCreated event with it)
   // synchronously within the same tick execInTab's own await resolves in,
   // so starting the listener afterward is a real race that dropped 5/7
   // accounts in a live run. Calling it here (unawaited) registers the
   // listener immediately; only the `await` below is deferred.
-  const newTabPromise = waitForNewTab(scanTabId);
-  const clicked = await execInTab(scanTabId, fnClickRFTraderLogin);
-  if (clicked) {
+  const newTabPromise = USE_RF_TRADER ? waitForNewTab(scanTabId) : null;
+  const clicked = USE_RF_TRADER ? await execInTab(scanTabId, fnClickRFTraderLogin) : false;
+  if (!USE_RF_TRADER) {
+    // Everything above already came from RF Client Zone's account page.
+  } else if (clicked) {
     const rfTab = await newTabPromise;
     if (rfTab) {
       try {
@@ -1526,12 +1717,13 @@ async function runFullScan() {
     // doesn't change mid-scan, and every account's Total Trades count
     // should be measured against the same threshold anyway.
     const tradeMinPlPct = await fnFetchTradeMinPlPct();
+    const marketRates = await fnFetchMarketRates();
 
     const active = allAccounts.filter((a) => a.status === 'Active');
     const rows = [];
     for (const acc of active) {
       try {
-        const result = await scrapeAccount(scanTabId, acc, tradeMinPlPct);
+        const result = await scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates);
         rows.push(...result.rows);
         if (result.diag) diagnostics.push({ account: acc.account, ...result.diag });
       } catch (err) {
