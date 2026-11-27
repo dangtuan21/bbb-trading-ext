@@ -55,7 +55,7 @@ moreleadnow.com points at this droplet's IP.
 ## 7. Verify
 ```
 systemctl status ext-server market-server caddy
-curl -u tuan:<password> https://moreleadnow.com/api/ext/status
+curl -u moregreen:<password> https://moreleadnow.com/api/ext/status
 ```
 
 ## Redeploying after code changes

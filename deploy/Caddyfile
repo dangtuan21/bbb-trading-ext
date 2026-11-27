@@ -13,7 +13,7 @@
 
 moreleadnow.com, www.moreleadnow.com {
 	basic_auth {
-		tuan $2b$10$RS/x0UKrfR8LTog0MZSZz.zrX5z/UCjLtiLjhmlB7ZcgGsmf6LlW2
+		moregreen $2a$10$Qg9Vmd7/ylpaECXr/Kc6L.DGa7sfO7b/JtQL7TIdcshH1kOC1zcc.
 	}
 
 	handle_path /api/ext/* {

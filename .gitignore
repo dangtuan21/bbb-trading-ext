@@ -44,3 +44,8 @@ trading-console/dist/
 # Editor
 .vscode/
 .idea/
+
+# Basic Auth credentials for the Chrome extensions -- see each extension's
+# auth.example.js (checked in). Copy it to auth.js and fill in the real
+# user:password; auth.js itself never lands in git.
+ext-*/auth.js

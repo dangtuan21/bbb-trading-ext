@@ -14,10 +14,11 @@
 const REBELSFUNDING_URL = 'https://rf-zone.rebelsfunding.com/';
 // Shared with the tastyfx extension -- see ext-server/server.js.
 const SERVER_URL = 'https://moreleadnow.com/api/ext';
-// Fill in after generating the Caddy Basic Auth password on the server
-// (see deploy/README.md, step 6) -- keep this repo private, this is the
-// only thing standing between the internet and your account balances.
-const SERVER_AUTH = 'Basic ' + btoa('tuan:ngvM4rSEHBYZTXkS5R9b');
+// Basic Auth credentials live in auth.js, which is gitignored. Copy
+// auth.example.js to auth.js and fill in the user:password that matches
+// the basic_auth hash in deploy/Caddyfile.
+importScripts('auth.js');
+const SERVER_AUTH = 'Basic ' + btoa(self.SERVER_CREDENTIALS);
 // config.json's runtime mirror (see trading-console/src/lib/useConfigView.js
 // and ext-server's CONFIG_MIRROR_FILE) -- public, no Authorization header,
 // same file RuleEditForm's rules and SettingsPage's "Trade Min PL %" field
