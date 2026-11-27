@@ -216,6 +216,28 @@ async function fnClickTab(tabName) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const before = tabStates();
+  // RF Client Zone redesign (confirmed live 2026-11-27): the Challenge/
+  // Funded/Free trial switcher is no longer Chakra role="tab" elements but
+  // a segmented control -- <div class="kx-seg" role="group"
+  // aria-label="Account type"> holding <button aria-pressed>Challenge<span
+  // class="kx-seg-count">7</span></button>. The count span makes the
+  // button's textContent "Challenge7", so neither the exact role-tab match
+  // nor the leaf-text match below can find it; strip the count instead.
+  function segStates() {
+    return Array.from(document.querySelectorAll('.kx-seg button[aria-pressed]')).map((b) => ({
+      text: b.textContent.trim(),
+      pressed: b.getAttribute('aria-pressed'),
+    }));
+  }
+  for (const b of document.querySelectorAll('.kx-seg button')) {
+    const count = b.querySelector('.kx-seg-count');
+    const label = (count ? b.textContent.replace(count.textContent, '') : b.textContent).trim();
+    if (label === tabName) {
+      simulateClick(b);
+      await sleep(600);
+      return { clicked: true, via: 'kx-seg', pressed: b.getAttribute('aria-pressed'), after: segStates() };
+    }
+  }
   const roleTabs = document.querySelectorAll('[role="tab"]');
   for (const t of roleTabs) {
     if (t.textContent.trim() === tabName) {
@@ -258,6 +280,45 @@ function fnParseAccounts(tabLabel) {
   // only has access to its own local scope once serialized into the page.
   const ACCOUNT_STATUS_VALUES = ['Active', 'Inactive', 'Failed', 'Passed', 'Breached', 'Closed', 'Pending'];
 
+  // RF Client Zone redesign (confirmed live 2026-11-27): each account is a
+  // <div class="kx-acc-row"> with labelled cells -- account id in
+  // .kx-acc-main .kx-cell-main, program in .kx-acc-main .kx-cell-sub
+  // (followed by an inline " · Phase 1/2" span), balance in
+  // .kx-acc-balance .kx-cell-main, phase in .kx-acc-extra, status in
+  // .kx-acc-status. The phase-badge is now a separate .kx-acc-chain button
+  // and the status comes AFTER balance/phase, so the old line-anchored
+  // parser below no longer lines up. Read the cells directly, only for
+  // rows whose Details button is visible -- same filter fnClickDetailsAt
+  // uses, so tabIndex stays in step with its button count.
+  const rows = Array.from(document.querySelectorAll('.kx-acc-row'));
+  if (rows.length) {
+    const accounts = [];
+    let tabIndex = 0;
+    for (const row of rows) {
+      const details = Array.from(row.querySelectorAll('button, [role="button"]')).find(
+        (b) => b.textContent.trim() === 'Details' && b.offsetParent !== null
+      );
+      if (!details) continue;
+      const cell = (sel) => row.querySelector(sel)?.textContent.trim() || '';
+      const sub = row.querySelector('.kx-acc-main .kx-cell-sub');
+      const inline = sub?.querySelector('.kx-acc-inline');
+      const program = sub ? (inline ? sub.textContent.replace(inline.textContent, '') : sub.textContent).trim() : '';
+      accounts.push({
+        account: cell('.kx-acc-main .kx-cell-main'),
+        status: cell('.kx-acc-status'),
+        program,
+        balance: cell('.kx-acc-balance .kx-cell-main'),
+        // See the old parser's note below: Funded accounts have no real phase.
+        phase: tabLabel === 'Funded' ? 'Fund' : cell('.kx-acc-extra'),
+        tab: tabLabel,
+        tabIndex,
+      });
+      tabIndex += 1;
+    }
+    return accounts;
+  }
+
+  // Pre-redesign layout (Chakra tabs + <article> cards), kept as a fallback.
   function findContainerWithText(marker) {
     const articles = document.querySelectorAll('article');
     for (const el of articles) {
@@ -456,6 +517,16 @@ function fnClickClosedTradesTab() {
       return { clicked: true };
     }
   }
+  // RF Client Zone redesign (confirmed live 2026-11-27): the trades table
+  // is now switched by a segmented control -- <div class="kx-seg"
+  // aria-label="Trade list"> with Closed/Open/Pending buttons -- instead of
+  // a "Closed Trades" tab.
+  for (const b of document.querySelectorAll('[aria-label="Trade list"] button')) {
+    if (b.textContent.trim() === 'Closed') {
+      if (b.getAttribute('aria-pressed') !== 'true') simulateClick(b);
+      return { clicked: true, via: 'kx-seg' };
+    }
+  }
   return { clicked: false };
 }
 
@@ -550,8 +621,11 @@ function fnVerifyRfTraderAccount(expectedAccountId) {
 
 function fnClickRFTraderLogin() {
   const candidates = Array.from(document.querySelectorAll('button, [role="button"], a'));
+  // RF Client Zone redesign (confirmed live 2026-11-27) renamed the
+  // account page's button to "Open RF Trader". Exact match only: the
+  // sidebar also has a plain "RF Trader" link that goes somewhere else.
   for (const el of candidates) {
-    if (el.textContent.trim() === 'RF-Trader Login') {
+    if (el.textContent.trim() === 'RF-Trader Login' || el.textContent.trim() === 'Open RF Trader') {
       el.click();
       return true;
     }
@@ -1116,7 +1190,23 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct) {
     // "Details" click is an in-app route change, not a real page load --
     // poll for the new content instead of assuming a fixed delay is enough.
     await waitForTextInTab(scanTabId, 'Balance', 10000);
+    // RF Client Zone redesign (confirmed live 2026-11-27): the Details page
+    // animates Balance/Equity counting up from 0 over ~1.1s ($12,458 ->
+    // $24,891 -> ... -> $40,302.61). Reading as soon as "Balance" appears
+    // caught a mid-animation value (e.g. 1,429.17 on a $40K account), which
+    // then made the dashboard's Max Loss % Per Trade check fire on every
+    // account. Re-read until two reads 400ms apart agree (5s cap).
     details = await execInTab(scanTabId, fnScrapeBalanceEquity, [acc.account]);
+    for (let settle = 0; settle < 12; settle++) {
+      await sleep(400);
+      const again = await execInTab(scanTabId, fnScrapeBalanceEquity, [acc.account]);
+      const stable = again?.balance === details?.balance && again?.equity === details?.equity;
+      details = again;
+      // Must look like money too: the accounts list (still showing if the
+      // Details route hasn't rendered yet) has its own "Balance" column
+      // header, followed by the "Phase" header -- stable, but not a value.
+      if (stable && /^-?\$?-?[\d,]+(\.\d+)?$/.test(details?.balance || '')) break;
+    }
     if (details?.accountIdFound !== false) break; // matched, or verification wasn't possible either way
 
     if (attempt < attempts - 1) {
