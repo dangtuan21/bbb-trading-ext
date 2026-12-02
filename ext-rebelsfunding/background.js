@@ -1399,6 +1399,17 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
   // before.
   let totalTrades = '';
   let totalTradesDiag = null;
+  // Set when fnCheckNoTradesYet fires below -- a real open position (that's
+  // the only way to reach this branch at all, see hasOpenPosition) with
+  // nothing on RF Client Zone's own Statistics page to read it off. Forces
+  // the RF-Trader SSO fallback below for THIS account only, regardless of
+  // USE_RF_TRADER, per Tuan (2026-12-02, re: RCF-842-57529): "When 'No
+  // trades found' but there is still Unrealized P/L != 0, we need to click
+  // on 'Open RF Trader' button to scrape the open positions." RF-Trader's
+  // own Positions tab doesn't care about closed-trade history, so it can
+  // still give the real Symbol/Direction/SL/TP that Client Zone has none of
+  // yet for an account like this.
+  let needsRfTraderFallback = false;
   const statsCardClickResult = hasOpenPosition
     ? await execInTab(scanTabId, fnClickStatisticsCard).catch(() => null)
     : null;
@@ -1413,6 +1424,7 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
     if (noTradesYet) {
       totalTrades = '0';
       openTrades = { found: false, reason: 'no-closed-trades-yet' };
+      needsRfTraderFallback = true;
     } else {
       await execInTab(scanTabId, fnClickClosedTradesTab).catch(() => {});
       await sleep(500);
@@ -1561,9 +1573,10 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
   // so starting the listener afterward is a real race that dropped 5/7
   // accounts in a live run. Calling it here (unawaited) registers the
   // listener immediately; only the `await` below is deferred.
-  const newTabPromise = USE_RF_TRADER ? waitForNewTab(scanTabId) : null;
-  const clicked = USE_RF_TRADER ? await execInTab(scanTabId, fnClickRFTraderLogin) : false;
-  if (!USE_RF_TRADER) {
+  const useRfTrader = USE_RF_TRADER || needsRfTraderFallback;
+  const newTabPromise = useRfTrader ? waitForNewTab(scanTabId) : null;
+  const clicked = useRfTrader ? await execInTab(scanTabId, fnClickRFTraderLogin) : false;
+  if (!useRfTrader) {
     // Everything above already came from RF Client Zone's account page.
   } else if (clicked) {
     const rfTab = await newTabPromise;
