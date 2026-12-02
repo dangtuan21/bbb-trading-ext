@@ -493,6 +493,23 @@ function fnScrapeAccountRules() {
   };
 }
 
+// RF Client Zone shows this exact empty state -- no trade table, no Trade
+// list (Closed/Open/Pending) toggle at all -- until the account's FIRST
+// trade closes, regardless of whether it currently has an open position.
+// Confirmed live 2026-12-02 on RCF-842-57529, a funded account with a real
+// open position (Used margin/Unrealized P/L both non-zero on its Details
+// page) but zero closed trades: its Statistics page read "No trades
+// found. Statistics appear after the first closed trade." instead of any
+// table or segmented control. Checked up front (see scrapeAccount's call
+// site) so this normal, expected platform state doesn't burn
+// fnScrapeClosedTradesPagePlPercents'/fnScrapeOpenTrades' full retry
+// budgets against elements that will never appear, and isn't logged as a
+// scrape diagnostic (closed-trades-table-not-found / open-trades-not-read)
+// that looks like a bug when it isn't one.
+function fnCheckNoTradesYet() {
+  return /No trades found/i.test(document.body.innerText || '');
+}
+
 // On the Statistics page: switches the "Trade list" segmented control to
 // Open and reads that table (Symbol, Order number, Direction, Open price,
 // Stop loss, Take profit, Volume, Opened). Prices come rounded to 4
@@ -1387,58 +1404,69 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
     : null;
   if (statsCardClickResult?.clicked) {
     await waitForTextInTab(scanTabId, 'Profit balance', 8000);
-    await execInTab(scanTabId, fnClickClosedTradesTab).catch(() => {});
-    await sleep(500);
-    const plPercents = [];
-    let pageFound = false;
-    let lastFirstOrderNumber = null;
-    // 50-page safety cap (mirrors this file's other bounded retry loops) --
-    // in practice every account seen so far fits on one 25-row page, this
-    // just keeps a genuinely high-volume account from counting in full
-    // instead of silently truncating at page 1.
-    for (let page = 0; page < 50; page++) {
-      let pageResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
-      for (let attempt = 0; attempt < 2 && !pageResult?.found; attempt++) {
-        await sleep(800);
-        pageResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
-      }
-      if (!pageResult?.found) break;
-      // Page 0 specifically: `found` only means the table's <thead> (with
-      // the right headers) exists in the DOM -- PrimeReact can paint that
-      // before all <tbody> rows have rendered, so a read taken right after
-      // the "Closed Trades" tab click can catch it mid-populate and return
-      // fewer rows than the page actually has (seen live: account
-      // 22026427572022 read as 1 qualifying trade when the page actually
-      // had 3 -- Tuan, 2026-09-21). Re-read once more a beat later and keep
-      // whichever read has MORE rows: a fully-rendered table never loses
-      // rows between two reads a few hundred ms apart, so the larger read
-      // is always at least as complete.
-      if (page === 0) {
-        await sleep(500);
-        const confirmResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
-        if (confirmResult?.found && confirmResult.values.length > pageResult.values.length) {
-          pageResult = confirmResult;
-        }
-      }
-      pageFound = true;
-      // Guards against double-counting: a next-page click that hadn't
-      // actually re-rendered yet (or a paginator that reported "last page"
-      // incorrectly) would otherwise re-read the same rows a second time.
-      if (page > 0 && pageResult.firstOrderNumber === lastFirstOrderNumber) break;
-      lastFirstOrderNumber = pageResult.firstOrderNumber;
-      plPercents.push(...pageResult.values);
-      const nextResult = await execInTab(scanTabId, fnClickClosedTradesNextPage).catch(() => null);
-      if (!nextResult?.clicked) break;
-      await sleep(600);
-    }
-    if (pageFound) {
-      totalTrades = String(plPercents.filter((v) => v !== null && Math.abs(v) > tradeMinPlPct).length);
+    // See fnCheckNoTradesYet's own comment -- an account can have a real
+    // open position and still show this page's empty state if nothing has
+    // closed yet, in which case there's no table/toggle here to read at
+    // all. Checked once, up front, rather than letting the closed-trades
+    // loop and fnScrapeOpenTrades each discover that the hard way.
+    const noTradesYet = await execInTab(scanTabId, fnCheckNoTradesYet).catch(() => false);
+    if (noTradesYet) {
+      totalTrades = '0';
+      openTrades = { found: false, reason: 'no-closed-trades-yet' };
     } else {
-      totalTradesDiag = { reason: 'closed-trades-table-not-found' };
+      await execInTab(scanTabId, fnClickClosedTradesTab).catch(() => {});
+      await sleep(500);
+      const plPercents = [];
+      let pageFound = false;
+      let lastFirstOrderNumber = null;
+      // 50-page safety cap (mirrors this file's other bounded retry loops) --
+      // in practice every account seen so far fits on one 25-row page, this
+      // just keeps a genuinely high-volume account from counting in full
+      // instead of silently truncating at page 1.
+      for (let page = 0; page < 50; page++) {
+        let pageResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
+        for (let attempt = 0; attempt < 2 && !pageResult?.found; attempt++) {
+          await sleep(800);
+          pageResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
+        }
+        if (!pageResult?.found) break;
+        // Page 0 specifically: `found` only means the table's <thead> (with
+        // the right headers) exists in the DOM -- PrimeReact can paint that
+        // before all <tbody> rows have rendered, so a read taken right after
+        // the "Closed Trades" tab click can catch it mid-populate and return
+        // fewer rows than the page actually has (seen live: account
+        // 22026427572022 read as 1 qualifying trade when the page actually
+        // had 3 -- Tuan, 2026-09-21). Re-read once more a beat later and keep
+        // whichever read has MORE rows: a fully-rendered table never loses
+        // rows between two reads a few hundred ms apart, so the larger read
+        // is always at least as complete.
+        if (page === 0) {
+          await sleep(500);
+          const confirmResult = await execInTab(scanTabId, fnScrapeClosedTradesPagePlPercents).catch(() => null);
+          if (confirmResult?.found && confirmResult.values.length > pageResult.values.length) {
+            pageResult = confirmResult;
+          }
+        }
+        pageFound = true;
+        // Guards against double-counting: a next-page click that hadn't
+        // actually re-rendered yet (or a paginator that reported "last page"
+        // incorrectly) would otherwise re-read the same rows a second time.
+        if (page > 0 && pageResult.firstOrderNumber === lastFirstOrderNumber) break;
+        lastFirstOrderNumber = pageResult.firstOrderNumber;
+        plPercents.push(...pageResult.values);
+        const nextResult = await execInTab(scanTabId, fnClickClosedTradesNextPage).catch(() => null);
+        if (!nextResult?.clicked) break;
+        await sleep(600);
+      }
+      if (pageFound) {
+        totalTrades = String(plPercents.filter((v) => v !== null && Math.abs(v) > tradeMinPlPct).length);
+      } else {
+        totalTradesDiag = { reason: 'closed-trades-table-not-found' };
+      }
+      // Same Statistics page: switch the trade list to Open and read the
+      // positions there, instead of logging into RF-Trader for them.
+      openTrades = await execInTab(scanTabId, fnScrapeOpenTrades).catch((err) => ({ found: false, reason: String(err) }));
     }
-    // Same Statistics page: switch the trade list to Open and read the
-    // positions there, instead of logging into RF-Trader for them.
-    openTrades = await execInTab(scanTabId, fnScrapeOpenTrades).catch((err) => ({ found: false, reason: String(err) }));
     await execInTab(scanTabId, fnGoBack).catch(() => {});
     await waitForTextInTab(scanTabId, 'Balance', 8000);
   } else if (hasOpenPosition) {
@@ -1518,9 +1546,15 @@ async function scrapeAccount(scanTabId, acc, tradeMinPlPct, marketRates = {}) {
       TakeProfitPrice: priceOrNone(t.takeProfit),
       PositionPL: i === 0 ? accountPL : '0.00',
     }));
-  } else if (hasOpenPosition) {
+  } else if (hasOpenPosition && openTrades?.reason !== 'no-closed-trades-yet') {
     diag = { reason: 'open-trades-not-read', detail: openTrades?.reason || 'statistics-page-not-opened' };
   }
+  // openTrades.reason === 'no-closed-trades-yet': a real open position with
+  // zero closed trades so far -- see fnCheckNoTradesYet's comment. Not a
+  // scrape failure, so no diag here; the account's row still gets its real
+  // Equity/AccountPL (already set above) via the !positions.length fallback
+  // below, just without per-trade Symbol/SL/TP (RF Client Zone itself has
+  // nothing to show for those yet).
   // waitForNewTab must start listening BEFORE the click, not after -- the
   // click's window.open() can fire (and the tabs.onCreated event with it)
   // synchronously within the same tick execInTab's own await resolves in,
